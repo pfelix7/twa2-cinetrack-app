@@ -1,0 +1,154 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  NODE_VERSION: "20"
+
+defaults:
+  run:
+    working-directory: cinetrack-app
+
+jobs:
+  # 1. INSTALL: set up the runtime and install dependencies (warms the npm cache for later jobs)
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cinetrack-app/package-lock.json
+      - run: npm ci
+
+  # 2. LINT
+  lint:
+    needs: install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cinetrack-app/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+
+  # 3a. DOCUMENTATION: generate HTML API docs from docs/openapi.yaml
+  docs:
+    needs: install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Generate API documentation
+        run: |
+          mkdir -p documentation
+          npx --yes @redocly/cli@1 build-docs docs/openapi.yaml --output documentation/index.html
+          cp ../CHANGELOG.md documentation/CHANGELOG.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: documentation
+          path: cinetrack-app/documentation/
+
+  # 3b. TESTS: run the automated tests and upload structured (JUnit XML) results
+  test:
+    needs: install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cinetrack-app/package-lock.json
+      - run: npm ci
+      - name: Run tests
+        run: |
+          mkdir -p "${{ github.workspace }}/test-results"
+          npm test --workspace=server -- \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="${{ github.workspace }}/test-results/test-results.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results/
+
+  # 4. BUILD: compile the client and package a release tarball for deployment
+  build:
+    needs: [lint, docs, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cinetrack-app/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Package release
+        run: |
+          mkdir -p release/server release/client
+          cp package.json package-lock.json release/
+          cp server/package.json release/server/
+          cp client/package.json release/client/
+          cp -r server/src release/server/
+          cp -r client/dist release/client/
+          tar -czf scenestack.tar.gz -C release .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: cinetrack-app/scenestack.tar.gz
+
+  # 5. DEPLOY: push the release to every team member's own EC2 instance.
+  # One GitHub Environment per member (same secret names in each): EC2_HOST, EC2_USER, EC2_SSH_KEY
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    strategy:
+      fail-fast: false
+      matrix:
+        member: [member1, member2] # <-- replace with the names of your GitHub Environments
+    environment: ${{ matrix.member }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Deploy to ${{ matrix.member }}'s EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+          scp -i ~/.ssh/deploy_key scenestack.tar.gz "$EC2_USER@$EC2_HOST:/tmp/scenestack.tar.gz"
+          ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
+          set -e
+          sudo mkdir -p /opt/scenestack/app
+          sudo chown -R "$USER" /opt/scenestack
+          rm -rf /opt/scenestack/app/*
+          tar -xzf /tmp/scenestack.tar.gz -C /opt/scenestack/app
+          cd /opt/scenestack/app
+          npm ci --omit=dev --workspace=server
+          sudo systemctl restart scenestack
+          sleep 5
+          curl -fsS http://localhost:3001/ > /dev/null
+          REMOTE
